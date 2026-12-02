@@ -58,39 +58,71 @@ func KeepList(cfg, read types.List) types.List {
 }
 
 // KeepStrFold returns the prior (state) value when the freshly-read value
-// differs from it only in letter case, otherwise the freshly-read value. It is
-// applied on refresh (Read), where no configuration is available: the cmdlets
-// accept enum-like strings case-insensitively but echo their own casing
-// ("MODERATE" written, "Moderate" read), so storing the read-back verbatim makes
-// every plan show a case-only update. A real change still comes through.
+// differs from it only in the letter case of an enum identifier (see
+// SameEnumFold), otherwise the freshly-read value. It is applied on refresh
+// (Read), where no configuration is available: the cmdlets accept enum-like
+// strings case-insensitively but echo their own casing ("MODERATE" written,
+// "Moderate" read), so storing the read-back verbatim makes every plan show a
+// case-only update. A real change still comes through, and so does a case-only
+// change of anything that is not an identifier (a regex `\d` -> `\D`, a URL, a
+// description, JSON).
 //
-// ponytail: applies to every plain string, so a case-only edit of free text
-// (a description) made outside Terraform is not detected. Restrict it to
-// enum-valued attributes once the spec knows which strings are enums.
+// ponytail: an alphanumeric secret or key looks like an identifier, so a
+// case-only change of one made outside Terraform is not detected. Add a
+// per-attribute opt-out if a frontend needs it.
 func KeepStrFold(prior, read types.String) types.String {
 	if prior.IsNull() || prior.IsUnknown() || read.IsNull() || read.IsUnknown() {
 		return read
 	}
-	if strings.EqualFold(prior.ValueString(), read.ValueString()) {
+	if SameEnumFold(prior.ValueString(), read.ValueString()) {
 		return prior
 	}
 	return read
+}
+
+// SameEnumFold reports whether a and b are equal, or differ only in letter case
+// while both look like enum identifiers (a letter, then letters, digits or
+// underscores: "MODERATE", "MimeHtml", "Use_Default"). Anything else is
+// compared exactly, because its case can carry meaning: regexes (`\d` vs `\D`),
+// URL paths, tokens with punctuation, JSON, free text with spaces.
+func SameEnumFold(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return isEnumIdent(a) && isEnumIdent(b) && strings.EqualFold(a, b)
+}
+
+func isEnumIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '_'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ReflectsFields returns a predicate that reports whether a read-back object
 // reflects the given configured string values (keyed by API field name). Only
 // known (explicitly configured) values are checked; null/unknown are ignored.
 // Used to wait out write-propagation lag after an update. Values are compared
-// case-insensitively: a service that echoes its own casing of an enum value
+// with SameEnumFold: a service that echoes its own casing of an enum value
 // ("Moderate" for a written "MODERATE") has applied the write, and an exact
-// comparison would spend the whole consistency budget waiting for it.
+// comparison would spend the whole consistency budget waiting for it. Other
+// strings are compared exactly, so a stale `\d` does not count as a written
+// `\D`.
 func ReflectsFields(want map[string]types.String, get func(obj map[string]any, field string) string) func(map[string]any) bool {
 	return func(obj map[string]any) bool {
 		for field, v := range want {
 			if v.IsNull() || v.IsUnknown() {
 				continue
 			}
-			if !strings.EqualFold(get(obj, field), v.ValueString()) {
+			if !SameEnumFold(get(obj, field), v.ValueString()) {
 				return false
 			}
 		}

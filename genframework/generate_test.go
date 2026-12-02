@@ -474,8 +474,8 @@ func TestUpdateKeepsPlannedID(t *testing.T) {
 // TestReadKeepsStateCasing verifies that Read reconciles the refreshed model
 // against the prior state, so a service that echoes its own casing of a written
 // enum value ("Moderate" for "MODERATE") does not produce a case-only diff on
-// every plan. Plain strings only: Object (JSON) attributes are normalised by
-// getObjectJSON, and bools/sets have no casing.
+// every plan. Object attributes are folded too: their enum-like scalars read
+// back verbatim through getObjectJSON. Bools and sets have no casing.
 func TestReadKeepsStateCasing(t *testing.T) {
 	cfg, r := roleGroupFixture()
 	r.Attributes = append(r.Attributes, Attribute{TFName: "auto_forwarding_mode", Field: "AutoForwardingMode", APIName: "AutoForwardingMode",
@@ -487,10 +487,10 @@ func TestReadKeepsStateCasing(t *testing.T) {
 		"func (r *roleGroupResource) reconcileRead(prior, read *roleGroupModel) {",
 		"read.Description = reconcile.KeepStrFold(prior.Description, read.Description)",
 		"read.Name = reconcile.KeepStrFold(prior.Name, read.Name)",
+		"read.AutoForwardingMode = reconcile.KeepStrFold(prior.AutoForwardingMode, read.AutoForwardingMode)",
 	)
 	for _, notWant := range []string{
-		"reconcile.KeepStrFold(prior.AutoForwardingMode", // Object attribute
-		"reconcile.KeepStrFold(prior.Roles",              // set attribute
+		"reconcile.KeepStrFold(prior.Roles", // set attribute
 	} {
 		if strings.Contains(src, notWant) {
 			t.Errorf("reconcileRead must not fold %q", notWant)

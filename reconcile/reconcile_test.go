@@ -72,6 +72,12 @@ func TestKeepStrFold(t *testing.T) {
 		{"unknown prior takes read", types.StringUnknown(), s("Moderate"), s("Moderate")},
 		{"cleared by service takes read", s("MODERATE"), types.StringNull(), types.StringNull()},
 		{"empty read is a real change", s("MODERATE"), s(""), s("")},
+		{"enum with digits and underscore", s("Use_Default2"), s("USE_DEFAULT2"), s("Use_Default2")},
+		{"regex case is meaningful", s(`^\d+$`), s(`^\D+$`), s(`^\D+$`)},
+		{"url path case is meaningful", s("https://x.example/Api"), s("https://x.example/api"), s("https://x.example/api")},
+		{"free text case is kept from read", s("Sales team"), s("sales team"), s("sales team")},
+		{"json case is kept from read", s(`["Contoso.com"]`), s(`["contoso.com"]`), s(`["contoso.com"]`)},
+		{"leading digit is not an identifier", s("1a"), s("1A"), s("1A")},
 	}
 	for _, c := range cases {
 		if got := KeepStrFold(c.prior, c.read); !got.Equal(c.want) {
@@ -91,5 +97,12 @@ func TestReflectsFieldsIgnoresCase(t *testing.T) {
 	}
 	if pred(map[string]any{"GiphyRatingType": "Strict"}) {
 		t.Error("a different value must not count as reflected")
+	}
+	regex := ReflectsFields(map[string]types.String{"Pattern": types.StringValue(`^\D+$`)}, get)
+	if regex(map[string]any{"Pattern": `^\d+$`}) {
+		t.Error("a stale regex differing only in case must not count as reflected")
+	}
+	if !regex(map[string]any{"Pattern": `^\D+$`}) {
+		t.Error("the written regex should count as reflected")
 	}
 }
