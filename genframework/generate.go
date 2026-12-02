@@ -122,6 +122,12 @@ func (r Resource) validate() error {
 			}
 			seen[strings.ToLower(k)] = true
 		}
+		switch {
+		case a.SettleReads < 0:
+			return fmt.Errorf("attribute %s: SettleReads must not be negative", a.TFName)
+		case a.SettleReads > 0 && !a.InUpdate:
+			return fmt.Errorf("attribute %s: SettleReads requires InUpdate", a.TFName)
+		}
 		if t := a.Toggle; t != nil {
 			switch {
 			case a.Type != TypeBool:
@@ -139,6 +145,17 @@ func (r Resource) validate() error {
 		}
 	}
 	return nil
+}
+
+// hasSettleReads reports whether any attribute raises the post-update read
+// count, which switches Update to refreshN.
+func (r Resource) hasSettleReads() bool {
+	for _, a := range r.Attributes {
+		if a.SettleReads > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // hasUpdateDelta reports whether a Set-* write may clear a list via a Remove

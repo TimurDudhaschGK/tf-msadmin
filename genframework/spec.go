@@ -50,6 +50,15 @@ type Attribute struct {
 	// TypeString, an empty state value (e.g. after import) does not force
 	// replacement: setting the value then only records it.
 	WriteOnly bool
+	// SettleReads raises the number of consecutive reflecting reads the
+	// post-update wait needs (resourcex.ReflectedReads, 2, by default) when this
+	// attribute changed in an Update. Use it for a value whose reads flap between
+	// old and new for longer than two reads because they hit different domain
+	// controllers (exo: RecipientTypeDetails after Set-Mailbox -Type, up to about
+	// 20 s). It only helps if the attribute is part of the wait: a plain string, a
+	// StateMap string, or a PointerParam bool/int. Requires InUpdate. Updates that
+	// leave it unchanged, and resources without it, wait exactly as before.
+	SettleReads int
 	// PointerParam is true when the binding's params field is a pointer
 	// (*bool / *string) rather than a value — the case for tri-state
 	// (Nullable<T>) APIs like the Teams config surface, where an explicit false /

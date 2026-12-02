@@ -534,7 +534,21 @@ func genUpdate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	fmt.Fprintf(b, "\t}, getString)\n")
 	genToggleReflected(b, r)
 	genScalarReflected(b, r)
-	fmt.Fprintf(b, "\tr.refresh(ctx, id, &plan, &resp.Diagnostics, reflected)\n")
+	if r.hasSettleReads() {
+		// An attribute that flaps longer than ReflectedReads raises the read
+		// count, but only when it changed in this Update.
+		fmt.Fprintf(b, "\treads := resourcex.ReflectedReads\n")
+		for _, a := range r.Attributes {
+			if a.SettleReads <= 0 {
+				continue
+			}
+			f := a.Field
+			fmt.Fprintf(b, "\tif !cfg.%s.IsUnknown() && !cfg.%s.IsNull() && !cfg.%s.Equal(state.%s) && reads < %d {\n\t\treads = %d\n\t}\n", f, f, f, f, a.SettleReads, a.SettleReads)
+		}
+		fmt.Fprintf(b, "\tr.refreshN(ctx, id, &plan, &resp.Diagnostics, reflected, reads)\n")
+	} else {
+		fmt.Fprintf(b, "\tr.refresh(ctx, id, &plan, &resp.Diagnostics, reflected)\n")
+	}
 	// Keep the planned id (prior state, via UseStateForUnknown): the object's GUID
 	// can change on Set (e.g. a Default policy after
 	// Enable-OrganizationCustomization), and a changed id fails the apply as an
@@ -779,8 +793,17 @@ func genHelpers(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg s
 	}
 	fmt.Fprintf(b, "}\n\n")
 
-	// refresh
-	fmt.Fprintf(b, "func (r *%s) refresh(ctx context.Context, identity string, m *%s, diags *diag.Diagnostics, reflected func(map[string]any) bool) bool {\n", recv, model)
+	// refresh (and refreshN, with a caller-chosen read count, when an attribute
+	// has SettleReads)
+	load := "resourcex.LoadUntil(ctx, consistency.Config{}, get, reflected)"
+	if r.hasSettleReads() {
+		fmt.Fprintf(b, "func (r *%s) refresh(ctx context.Context, identity string, m *%s, diags *diag.Diagnostics, reflected func(map[string]any) bool) bool {\n", recv, model)
+		fmt.Fprintf(b, "\treturn r.refreshN(ctx, identity, m, diags, reflected, resourcex.ReflectedReads)\n}\n\n")
+		fmt.Fprintf(b, "func (r *%s) refreshN(ctx context.Context, identity string, m *%s, diags *diag.Diagnostics, reflected func(map[string]any) bool, reads int) bool {\n", recv, model)
+		load = "resourcex.LoadUntilN(ctx, consistency.Config{}, get, reflected, reads)"
+	} else {
+		fmt.Fprintf(b, "func (r *%s) refresh(ctx context.Context, identity string, m *%s, diags *diag.Diagnostics, reflected func(map[string]any) bool) bool {\n", recv, model)
+	}
 	fmt.Fprintf(b, "\tget := func(ctx context.Context) (map[string]any, bool, error) {\n")
 	if r.Read.IdentityField != "" {
 		fmt.Fprintf(b, "\t\tres, gerr := %s.%s(ctx, %s.%s{%s: identity})\n", svc, r.Read.Method, pkg, r.Read.Params, r.Read.IdentityField)
@@ -789,7 +812,7 @@ func genHelpers(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg s
 	}
 	fmt.Fprintf(b, "\t\tif gerr != nil {\n\t\t\tif isNotFound(gerr) {\n\t\t\t\treturn nil, false, nil\n\t\t\t}\n\t\t\treturn nil, false, gerr\n\t\t}\n")
 	fmt.Fprintf(b, "\t\to := firstObject(res.Value)\n\t\treturn o, o != nil, nil\n\t}\n")
-	fmt.Fprintf(b, "\tobj, present, err := resourcex.LoadUntil(ctx, consistency.Config{}, get, reflected)\n")
+	fmt.Fprintf(b, "\tobj, present, err := %s\n", load)
 	fmt.Fprintf(b, "\tif err != nil {\n\t\tdiags.AddError(%q, err.Error())\n\t\treturn false\n\t}\n", r.cmdlet("Get")+" failed")
 	fmt.Fprintf(b, "\tif !present {\n\t\treturn false\n\t}\n")
 	fmt.Fprintf(b, "\tread%s(ctx, obj, m)\n", r.Noun)

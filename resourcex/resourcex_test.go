@@ -137,3 +137,31 @@ func TestRetryWriteCallExhausted(t *testing.T) {
 		t.Fatalf("err=%v n=%d (want last not-found after %d calls)", err, n, fastCfg.Attempts)
 	}
 }
+
+// Set-Mailbox -Type flaps: reads hit different domain controllers and return
+// the new, then the old, then the new RecipientTypeDetails for up to about 20 s
+// (terraform-provider-exo#51). Two reads accept the first new pair; four ride
+// out the flap.
+func TestLoadUntilNSettlesLongerFlap(t *testing.T) {
+	cfg := consistency.Config{Attempts: 10, Delay: time.Millisecond}
+	reflected := func(s string) bool { return s == "new" }
+	flap := []string{"new", "new", "old", "old", "new", "new", "new", "new"}
+
+	get, n := seqGet(flap...)
+	if _, _, err := LoadUntilN(context.Background(), cfg, get, reflected, ReflectedReads); err != nil || *n != 2 {
+		t.Fatalf("reads=2: err=%v n=%d (want 2 reads)", err, *n)
+	}
+	get, n = seqGet(flap...)
+	v, present, err := LoadUntilN(context.Background(), cfg, get, reflected, 4)
+	if err != nil || !present || v != "new" || *n != 8 {
+		t.Fatalf("reads=4: v=%q present=%v err=%v n=%d (want 8 reads)", v, present, err, *n)
+	}
+}
+
+func TestLoadUntilNBelowOneCountsAsOne(t *testing.T) {
+	get, n := seqGet("new", "new")
+	reflected := func(s string) bool { return s == "new" }
+	if _, present, err := LoadUntilN(context.Background(), fastCfg, get, reflected, 0); err != nil || !present || *n != 1 {
+		t.Fatalf("present=%v err=%v n=%d (want 1 read)", present, err, *n)
+	}
+}

@@ -77,6 +77,19 @@ const ReflectedReads = 2
 // It returns present=false only when the object was never seen within the
 // window (really gone), and a non-nil error only on a fatal get error.
 func LoadUntil[T any](ctx context.Context, cfg consistency.Config, get consistency.Getter[T], reflected func(T) bool) (T, bool, error) {
+	return LoadUntilN(ctx, cfg, get, reflected, ReflectedReads)
+}
+
+// LoadUntilN is LoadUntil with the number of consecutive reflecting reads
+// given by the caller (values below 1 count as 1). Generated Updates raise it
+// above ReflectedReads for attributes whose reads flap between old and new for
+// longer than two reads (Attribute.SettleReads), e.g. RecipientTypeDetails after
+// Set-Mailbox -Type. The reads still share cfg's budget, so a count close to
+// cfg.Attempts leaves little room for lag before the first reflecting read.
+func LoadUntilN[T any](ctx context.Context, cfg consistency.Config, get consistency.Getter[T], reflected func(T) bool, reads int) (T, bool, error) {
+	if reads < 1 {
+		reads = 1
+	}
 	var lastSeen T
 	seen := false
 	streak := 0 // consecutive reads that reflect the write
@@ -101,7 +114,7 @@ func LoadUntil[T any](ctx context.Context, cfg consistency.Config, get consisten
 				return false
 			}
 			streak++
-			return streak >= ReflectedReads
+			return streak >= reads
 		}
 	}
 	v, ok, err := consistency.RetryUntil(ctx, cfg, wrapped, pred)
