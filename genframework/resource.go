@@ -821,13 +821,15 @@ func genHelpers(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg s
 	}
 	fmt.Fprintf(b, "}\n\n")
 
-	// reconcileRead keeps the state's casing of plain strings that the service
-	// reads back in a different case (Read has no config to reconcile against).
-	// Object (JSON) attributes are excluded: getObjectJSON normalises them and
-	// they are compared semantically elsewhere.
+	// reconcileRead keeps the state's casing of string attributes that the
+	// service reads back in a different case (Read has no config to reconcile
+	// against). Object (System.Object) attributes are included: most of them are
+	// enum-like scalars that getObjectJSON returns verbatim ("MimeHtml" for
+	// "mimehtml"). For JSON text the fold also keeps the prior value on a
+	// case-only difference, the same ceiling as free text (see KeepStrFold).
 	fmt.Fprintf(b, "func (r *%s) reconcileRead(prior, read *%s) {\n", recv, model)
 	for _, a := range r.Attributes {
-		if a.Type == TypeString && !a.Object {
+		if a.Type == TypeString {
 			fmt.Fprintf(b, "\tread.%s = reconcile.KeepStrFold(prior.%s, read.%s)\n", a.Field, a.Field, a.Field)
 		}
 	}

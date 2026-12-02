@@ -64,9 +64,10 @@ func KeepList(cfg, read types.List) types.List {
 // ("MODERATE" written, "Moderate" read), so storing the read-back verbatim makes
 // every plan show a case-only update. A real change still comes through.
 //
-// ponytail: applies to every plain string, so a case-only edit of free text
-// (a description) made outside Terraform is not detected. Restrict it to
-// enum-valued attributes once the spec knows which strings are enums.
+// ponytail: applies to every string attribute, including System.Object ones
+// (mostly enums, sometimes JSON text), so a case-only edit of free text (a
+// description) or of JSON made outside Terraform is not detected. Restrict it
+// to enum-valued attributes once the spec knows which strings are enums.
 func KeepStrFold(prior, read types.String) types.String {
 	if prior.IsNull() || prior.IsUnknown() || read.IsNull() || read.IsUnknown() {
 		return read
