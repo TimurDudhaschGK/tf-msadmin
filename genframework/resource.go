@@ -246,6 +246,12 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 		}
 		fmt.Fprintf(b, "\tp.%s = plan.Identity.ValueString()\n", key)
 	}
+	b.WriteString(switchAssigns("\t", "p", r.Create.Switches))
+	// Members the New cmdlet takes itself go into the same call (see
+	// MemberCollection.CreateField).
+	if mc := r.Members; mc != nil && mc.CreateField != "" {
+		fmt.Fprintf(b, "\tif mem := toStringSlice(ctx, plan.%s, &resp.Diagnostics); len(mem) > 0 {\n\t\tp.%s = mem\n\t}\n", mc.Field, mc.CreateField)
+	}
 	fmt.Fprintf(b, "\tif resp.Diagnostics.HasError() {\n\t\treturn\n\t}\n")
 	// Main writes (New here, Set in Update/config Create/adopt) retry on
 	// isNotFound: a write referencing an object created moments earlier in the
@@ -270,10 +276,13 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	// if the API returned neither.
 	fmt.Fprintf(b, "\t\tif obj == nil {\n\t\t\tresp.Diagnostics.AddError(%q, %q)\n\t\t\treturn\n\t\t}\n", r.cmdlet("New")+" returned no object", "the cmdlet did not return the created object and it could not be read back")
 	fmt.Fprintf(b, "\t\tread%s(ctx, obj, &plan)\n\t}\n", r.Noun)
-	if mc := r.Members; mc != nil {
+	// Members that went in with New need no second call. The refresh above has
+	// read them back; where the object could not be read back and the create
+	// response stands in for it, plan still holds the planned members.
+	if mc := r.Members; mc != nil && mc.CreateField == "" {
 		fmt.Fprintf(b, "\tif mem := toStringSlice(ctx, cfg.%s, &resp.Diagnostics); len(mem) > 0 {\n", mc.Field)
 		fmt.Fprintf(b, "\t\tif merr := resourcex.RetryWrite(ctx, consistency.Config{}, func(ctx context.Context) error {\n")
-		fmt.Fprintf(b, "\t\t\t_, e := %s.%s(ctx, %s.%s{%s: ident, %s: mem})\n\t\t\treturn e\n\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField)
+		fmt.Fprintf(b, "\t\t\t_, e := %s.%s(ctx, %s.%s{%s: ident, %s: mem%s})\n\t\t\treturn e\n\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField, switchFields(mc.UpdateSwitches))
 		fmt.Fprintf(b, "\t\t\tresp.Diagnostics.AddError(%q, merr.Error())\n\t\t\treturn\n\t\t}\n", "Update-"+r.Noun+"Member failed")
 		fmt.Fprintf(b, "\t\tread%sMembers(ctx, %s, ident, &plan)\n\t}\n", r.Noun, svc)
 	}
@@ -295,6 +304,7 @@ func genAdoptBranch(b *bytes.Buffer, cfg Config, r Resource, svc, pkg string) {
 	fmt.Fprintf(b, "\tif plan.Identity.ValueString() == %q {\n", r.AdoptIdentity)
 	fmt.Fprintf(b, "\t\tsp := %s.%s{}\n", pkg, r.Update.Params)
 	fmt.Fprintf(b, "\t\tsp.%s = plan.Identity.ValueString()\n", idField)
+	b.WriteString(switchAssigns("\t\t", "sp", r.Update.Switches))
 	genCurrent(b, r, "plan.Identity.ValueString()")
 	for _, a := range r.Attributes {
 		if !a.InUpdate {
@@ -319,7 +329,7 @@ func genAdoptBranch(b *bytes.Buffer, cfg Config, r Resource, svc, pkg string) {
 	if mc := r.Members; mc != nil {
 		fmt.Fprintf(b, "\t\tif mem := toStringSlice(ctx, cfg.%s, &resp.Diagnostics); len(mem) > 0 {\n", mc.Field)
 		fmt.Fprintf(b, "\t\t\tif merr := resourcex.RetryWrite(ctx, consistency.Config{}, func(ctx context.Context) error {\n")
-		fmt.Fprintf(b, "\t\t\t\t_, e := %s.%s(ctx, %s.%s{%s: ident, %s: mem})\n\t\t\t\treturn e\n\t\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField)
+		fmt.Fprintf(b, "\t\t\t\t_, e := %s.%s(ctx, %s.%s{%s: ident, %s: mem%s})\n\t\t\t\treturn e\n\t\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField, switchFields(mc.UpdateSwitches))
 		fmt.Fprintf(b, "\t\t\t\tresp.Diagnostics.AddError(%q, merr.Error())\n\t\t\t\treturn\n\t\t\t}\n", "Update-"+r.Noun+"Member failed")
 		fmt.Fprintf(b, "\t\t\tread%sMembers(ctx, %s, ident, &plan)\n\t\t}\n", r.Noun, svc)
 	}
@@ -394,6 +404,7 @@ func genConfigCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, 
 	if r.Update.IdentityField != "" {
 		fmt.Fprintf(b, "\tsp.%s = plan.Identity.ValueString()\n", r.Update.IdentityField)
 	}
+	b.WriteString(switchAssigns("\t", "sp", r.Update.Switches))
 	if r.Singleton {
 		genCurrent(b, r, `""`)
 	} else {
@@ -494,6 +505,7 @@ func genUpdate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	if r.Update.IdentityField != "" {
 		fmt.Fprintf(b, "\tsp.%s = id\n", r.Update.IdentityField)
 	}
+	b.WriteString(switchAssigns("\t", "sp", r.Update.Switches))
 	genCurrent(b, r, "id")
 	for _, a := range r.Attributes {
 		if !a.InUpdate {
@@ -546,7 +558,7 @@ func genUpdate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 		fmt.Fprintf(b, "\tif !plan.%s.Equal(state.%s) {\n", mc.Field, mc.Field)
 		fmt.Fprintf(b, "\t\tmem := toStringSlice(ctx, plan.%s, &resp.Diagnostics)\n", mc.Field)
 		fmt.Fprintf(b, "\t\tif merr := resourcex.RetryWrite(ctx, consistency.Config{}, func(ctx context.Context) error {\n")
-		fmt.Fprintf(b, "\t\t\t_, e := %s.%s(ctx, %s.%s{%s: id, %s: mem})\n\t\t\treturn e\n\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField)
+		fmt.Fprintf(b, "\t\t\t_, e := %s.%s(ctx, %s.%s{%s: id, %s: mem%s})\n\t\t\treturn e\n\t\t}, isNotFound); merr != nil {\n", svc, mc.UpdateMethod, pkg, mc.UpdateParams, mc.IdentityField, mc.MembersField, switchFields(mc.UpdateSwitches))
 		fmt.Fprintf(b, "\t\t\tresp.Diagnostics.AddError(%q, merr.Error())\n\t\t\treturn\n\t\t}\n", "Update-"+r.Noun+"Member failed")
 		fmt.Fprintf(b, "\t\tread%sMembers(ctx, %s, id, &plan)\n\t}\n", r.Noun, svc)
 	}
@@ -567,7 +579,7 @@ func genDelete(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 			r.Noun+" "+r.AdoptIdentity+" not deleted",
 			"The "+r.AdoptIdentity+" "+r.Noun+" is a built-in tenant singleton that cannot be removed. It has been dropped from Terraform state but remains unchanged in the tenant.")
 	}
-	remove := fmt.Sprintf("%s.%s(ctx, %s.%s{%s: r.identityOf(state)})", svc, r.Delete.Method, pkg, r.Delete.Params, r.Delete.IdentityField)
+	remove := fmt.Sprintf("%s.%s(ctx, %s.%s{%s: r.identityOf(state)%s})", svc, r.Delete.Method, pkg, r.Delete.Params, r.Delete.IdentityField, switchFields(r.Delete.Switches))
 	if cfg.WriteConflict != "" {
 		// Remove has no not-found retry (not-found means already gone), only the
 		// conflict retry.
@@ -576,6 +588,34 @@ func genDelete(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 		fmt.Fprintf(b, "\tif _, err := %s; err != nil {\n", remove)
 	}
 	fmt.Fprintf(b, "\t\tif !isNotFound(err) {\n\t\t\tresp.Diagnostics.AddError(%q, err.Error())\n\t\t}\n\t}\n}\n\n", r.cmdlet("Remove")+" failed")
+}
+
+// value is the Go expression that sets the switch on a params struct.
+func (s Switch) value() string {
+	if s.Pointer {
+		return "types.BoolValue(true).ValueBoolPointer()"
+	}
+	return "true"
+}
+
+// switchAssigns renders one assignment per switch on the params variable v, each
+// on its own line with the given indent ("sp.Bypass... = true").
+func switchAssigns(indent, v string, switches []Switch) string {
+	var sb strings.Builder
+	for _, s := range switches {
+		fmt.Fprintf(&sb, "%s%s.%s = %s\n", indent, v, s.Field, s.value())
+	}
+	return sb.String()
+}
+
+// switchFields renders the switches as further fields of a params struct
+// literal, each with a leading comma (", Bypass...: true").
+func switchFields(switches []Switch) string {
+	var sb strings.Builder
+	for _, s := range switches {
+		fmt.Fprintf(&sb, ", %s: %s", s.Field, s.value())
+	}
+	return sb.String()
 }
 
 // assignmentUserRead is the bindings-service method that reads a user's effective

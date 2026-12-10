@@ -73,6 +73,9 @@ func (r Resource) validate() error {
 	if r.AssignmentGroup && (!r.Assignment || r.AssignmentPolicyType == "" || r.Create.Method == "" || r.Create.Params == "") {
 		return fmt.Errorf("AssignmentGroup requires Assignment, AssignmentPolicyType and the grant op in Create")
 	}
+	if err := r.validateSwitches(); err != nil {
+		return err
+	}
 	names := map[string]bool{}
 	for _, a := range r.Attributes {
 		names[a.TFName] = true
@@ -136,6 +139,90 @@ func (r Resource) validate() error {
 			case t.EnableMethod == "" || t.EnableParams == "" || t.DisableMethod == "" || t.DisableParams == "":
 				return fmt.Errorf("attribute %s: Toggle needs Enable/Disable methods and params", a.TFName)
 			}
+		}
+	}
+	return nil
+}
+
+// validateSwitches rejects switches, and a members CreateField, that no
+// generated call would carry, and switches that name a params field the call
+// already fills.
+func (r Resource) validateSwitches() error {
+	// Why the resource emits no call for an op's switches ("" when it does).
+	noCall := func(config string) string {
+		switch {
+		case r.Assignment:
+			return "an Assignment resource sends no switches"
+		case r.DataSourceOnly:
+			return "a DataSourceOnly resource only reads"
+		case r.Config:
+			return config
+		}
+		return ""
+	}
+	// The params fields each call fills besides the switches.
+	create, update := map[string]string{}, map[string]string{}
+	for _, a := range r.Attributes {
+		if a.InCreate {
+			create[a.Field] = "attribute " + a.TFName
+		}
+		if a.InUpdate {
+			update[a.Field] = "attribute " + a.TFName
+			if a.Delta {
+				update[a.Field+"Delta"] = "attribute " + a.TFName
+			}
+		}
+	}
+	if r.IdentityIsName {
+		key := r.Create.IdentityField
+		if key == "" {
+			key = "Identity"
+		}
+		create[key] = "the identity"
+	}
+	if f := r.Update.IdentityField; f != "" {
+		update[f] = "the identity"
+	} else if r.AdoptIdentity != "" {
+		update["Identity"] = "the identity"
+	}
+	var member map[string]string
+	var memberSwitches []Switch
+	if mc := r.Members; mc != nil {
+		if mc.CreateField != "" {
+			if r.Config || r.Create.Method == "" {
+				return fmt.Errorf("Members.CreateField requires a Create op and cannot be combined with Config")
+			}
+			create[mc.CreateField] = "the members"
+		}
+		member = map[string]string{mc.IdentityField: "the identity", mc.MembersField: "the members"}
+		memberSwitches = mc.UpdateSwitches
+	}
+	for _, c := range []struct {
+		name     string
+		switches []Switch
+		noCall   string
+		filled   map[string]string
+	}{
+		{"Create.Switches", r.Create.Switches, noCall("a Config resource has no New call"), create},
+		{"Read.Switches", r.Read.Switches, "a read sends no switches", nil},
+		{"Update.Switches", r.Update.Switches, noCall(""), update},
+		{"Delete.Switches", r.Delete.Switches, noCall("a Config resource has no Remove call"), map[string]string{r.Delete.IdentityField: "the identity"}},
+		{"Members.UpdateSwitches", memberSwitches, noCall(""), member},
+	} {
+		if len(c.switches) > 0 && c.noCall != "" {
+			return fmt.Errorf("%s: %s", c.name, c.noCall)
+		}
+		seen := map[string]bool{}
+		for _, s := range c.switches {
+			switch {
+			case s.Field == "":
+				return fmt.Errorf("%s: a Switch needs a Field", c.name)
+			case seen[s.Field]:
+				return fmt.Errorf("%s: %s is listed twice", c.name, s.Field)
+			case c.filled[s.Field] != "":
+				return fmt.Errorf("%s: %s is already sent as %s", c.name, s.Field, c.filled[s.Field])
+			}
+			seen[s.Field] = true
 		}
 	}
 	return nil

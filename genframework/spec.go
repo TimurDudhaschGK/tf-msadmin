@@ -140,6 +140,32 @@ type Op struct {
 	// key — it applies org-wide (e.g. Set-AvailabilityConfig). Not used by
 	// Create (New rarely takes a key).
 	IdentityField string
+	// Switches are boolean parameters sent as true with the op's write calls.
+	// They are for parameters that are no setting of the object but tell the
+	// service how to run the cmdlet, e.g. -BypassSecurityGroupManagerCheck on
+	// Set- and Remove-DistributionGroup: the provider acts as an administrator,
+	// and an app-only caller is never a manager of the group it changes.
+	//
+	// They are emitted on:
+	//   - Create: the New-* call;
+	//   - Update: every Set-* call, which is the one in Update, the Create of a
+	//     Config resource and the AdoptIdentity branch of Create;
+	//   - Delete: the Remove-* call.
+	//
+	// The member replacement takes its own (MemberCollection.UpdateSwitches).
+	// No other call carries switches, so Generate rejects them where they would
+	// be dropped: on Read, on any op of an Assignment or DataSourceOnly
+	// resource, and on Create and Delete of a Config resource. A switch must
+	// name a field the op does not already fill (an attribute it sends, its
+	// identity).
+	Switches []Switch
+}
+
+// Switch is a boolean cmdlet parameter the generated code sends as true with
+// the calls listed at Op.Switches and MemberCollection.UpdateSwitches.
+type Switch struct {
+	Field   string // params field, e.g. "BypassSecurityGroupManagerCheck"
+	Pointer bool   // the field is a *bool (typed bindings) rather than a bool
 }
 
 // MemberCollection describes a members sub-collection managed by companion
@@ -157,6 +183,21 @@ type MemberCollection struct {
 	IdentityField string   // key param on the member cmdlets, e.g. "Identity"
 	MembersField  string   // set param on Update-<Noun>Member, e.g. "Members"
 	ReadKeys      []string // read-back object fields for a member's identity, e.g. ["PrimarySmtpAddress","Name"]
+	// UpdateSwitches are sent as true with every Update-<Noun>Member call (in
+	// Create, its AdoptIdentity branch and Update), e.g.
+	// -BypassSecurityGroupManagerCheck: without it Exchange lets only a manager
+	// of the group replace its members, and a group created app-only has none
+	// unless one is configured. Get-<Noun>Member carries no switches.
+	UpdateSwitches []Switch
+	// CreateField, when set, names the params field of the New cmdlet that takes
+	// the initial members (e.g. "Members" on New-DistributionGroup). Create then
+	// passes the configured members with New and makes no Update-<Noun>Member
+	// call: the object exists with its members after one call, so a failing
+	// member write cannot leave an object behind that is missing from state.
+	// The AdoptIdentity branch of Create makes no New call and still replaces
+	// the members. Generate rejects it on a Config resource and without a
+	// Create op, where no New call exists.
+	CreateField string
 }
 
 // Resource is a normalized description of one resource to generate.
