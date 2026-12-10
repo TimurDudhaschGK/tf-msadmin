@@ -140,6 +140,19 @@ type Op struct {
 	// key — it applies org-wide (e.g. Set-AvailabilityConfig). Not used by
 	// Create (New rarely takes a key).
 	IdentityField string
+	// Switches are sent as true with every call of the op. They are for
+	// parameters that are no setting of the object but tell the service how to
+	// run the cmdlet, e.g. -BypassSecurityGroupManagerCheck on Set- and
+	// Remove-DistributionGroup: the provider acts as an administrator, and an
+	// app-only caller is never a manager of the group it changes.
+	Switches []Switch
+}
+
+// Switch is a boolean cmdlet parameter the generated code always sends as true
+// (see Op.Switches and MemberCollection.UpdateSwitches).
+type Switch struct {
+	Field   string // params field, e.g. "BypassSecurityGroupManagerCheck"
+	Pointer bool   // the field is a *bool (typed bindings) rather than a bool
 }
 
 // MemberCollection describes a members sub-collection managed by companion
@@ -157,6 +170,16 @@ type MemberCollection struct {
 	IdentityField string   // key param on the member cmdlets, e.g. "Identity"
 	MembersField  string   // set param on Update-<Noun>Member, e.g. "Members"
 	ReadKeys      []string // read-back object fields for a member's identity, e.g. ["PrimarySmtpAddress","Name"]
+	// UpdateSwitches are sent as true with every Update-<Noun>Member call, e.g.
+	// -BypassSecurityGroupManagerCheck: without it Exchange lets only a manager
+	// of the group replace its members, and a group created app-only has none.
+	UpdateSwitches []Switch
+	// CreateField, when set, names the params field of the New cmdlet that takes
+	// the initial members (e.g. "Members" on New-DistributionGroup). Create then
+	// passes the configured members with New and makes no Update-<Noun>Member
+	// call: the object exists with its members after one call, so a failing
+	// member write cannot leave an object behind that is missing from state.
+	CreateField string
 }
 
 // Resource is a normalized description of one resource to generate.
