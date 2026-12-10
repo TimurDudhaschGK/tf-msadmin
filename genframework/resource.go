@@ -270,7 +270,13 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	} else {
 		fmt.Fprintf(b, "\tident := %s\n", r.identityReadExpr())
 	}
-	fmt.Fprintf(b, "\tif !r.refresh(ctx, ident, &plan, &resp.Diagnostics, nil) {\n")
+	// The read-back waits for what a follow-up Set-* wrote (see
+	// genCreateFollowUp); without one it only waits for the object.
+	reflected := "nil"
+	if genCreateFollowUp(b, cfg, r, svc, pkg) {
+		reflected = "reflected"
+	}
+	fmt.Fprintf(b, "\tif !r.refresh(ctx, ident, &plan, &resp.Diagnostics, %s) {\n", reflected)
 	fmt.Fprintf(b, "\t\tif resp.Diagnostics.HasError() {\n\t\t\treturn\n\t\t}\n")
 	// The object couldn't be read back; fall back to the create response, or fail
 	// if the API returned neither.
@@ -288,6 +294,152 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	}
 	fmt.Fprintf(b, "\tr.reconcileState(&cfg, &plan)\n")
 	fmt.Fprintf(b, "\tresp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)\n}\n\n")
+}
+
+// followUpPendingKey is the private state key Create sets when its follow-up
+// Set-* did not go through although a write-only attribute was configured, and
+// Read clears (see genCreateFollowUp).
+const followUpPendingKey = "set_after_create_pending"
+
+// genCreateFollowUp emits, between Create's New-* call and the read-back, the
+// follow-up Set-* for the configured attributes that New-* does not accept (see
+// Resource.SetAfterCreate), and reports whether it emitted one. In scope are
+// `plan` (the planned values; nothing is read yet) and `ident`, the identity
+// from the create response or, for IdentityIsName, the planned one.
+//
+// The emitted code declares `reflected` for the read-back that follows. It
+// stays nil, so the read only waits for the object, unless the Set-* went
+// through: then it is the predicate over the attributes that were sent, and the
+// read waits until it shows them, as the read after an Update does. Write-only
+// attributes are left out of it, since no read ever shows them.
+//
+// The Set-* is the only call, and it is made only when a parameter was
+// assigned. It goes through writeCall like every main write, so a not-found
+// from a server the new object has not reached yet is retried.
+//
+// The block adds warnings only: the object exists, Create goes on to read it
+// and save the state, and a state saved together with an error would make
+// Terraform taint the object and replace it on the next apply. A value that
+// cannot be converted (its diagnostics go to the block's own `fd`), a missing
+// identity and a failed Set-* are each a warning. reconcileState then keeps the
+// configured values, as Terraform requires of a create, and the next refresh
+// shows what is missing as drift.
+//
+// A write-only attribute is the exception: Read never reads it, so the
+// configured value would stay in the state and no plan would send it again.
+// When the follow-up did not go through and a write-only attribute was part of
+// it, the block therefore sets followUpPendingKey in the private state, which
+// Terraform saves with the state; genRead drops the write-only values from the
+// state when it finds the key. Resources without a write-only follow-up
+// attribute get no private state code.
+func genCreateFollowUp(b *bytes.Buffer, cfg Config, r Resource, svc, pkg string) bool {
+	attrs := r.followUpAttrs()
+	if len(attrs) == 0 {
+		return false
+	}
+	hasSet := false
+	var readable []Attribute // those a read can show
+	for _, a := range attrs {
+		if a.Type == TypeStringSet {
+			hasSet = true
+		}
+		if !a.WriteOnly {
+			readable = append(readable, a)
+		}
+	}
+	writeOnly := len(r.followUpWriteOnly()) > 0
+	setCmd, newCmd := r.cmdlet("Set"), r.cmdlet("New")
+	// What the next plan does about the settings that are missing.
+	next := "The state records the configured values; the next plan reads the real ones and shows the missing settings as an in-place update."
+	if writeOnly {
+		next = "The state records the configured values. The next plan reads the real ones, drops the recorded value of a write-only setting, which cannot be read, and shows the missing settings as an in-place update."
+	}
+	failed := ""
+	if writeOnly {
+		failed = "\t\t\tfailed = true\n"
+	}
+	fmt.Fprintf(b, "\t// Follow-up %s, before the object is read back: the configured attributes\n", setCmd)
+	fmt.Fprintf(b, "\t// that %s does not accept. The read below waits for what it wrote.\n", newCmd)
+	fmt.Fprintf(b, "\tvar reflected func(map[string]any) bool\n")
+	fmt.Fprintf(b, "\t{\n")
+	fmt.Fprintf(b, "\t\tsp := %s.%s{}\n", pkg, r.Update.Params)
+	if r.Update.IdentityField != "" {
+		fmt.Fprintf(b, "\t\tsp.%s = ident\n", r.Update.IdentityField)
+	}
+	fmt.Fprintf(b, "\t\tfollowUp := false\n")
+	if writeOnly {
+		fmt.Fprintf(b, "\t\twriteOnly, failed := false, false\n")
+	}
+	if hasSet {
+		// Not resp.Diagnostics: an error there would be saved with the state.
+		fmt.Fprintf(b, "\t\tvar fd diag.Diagnostics\n")
+	}
+	for _, a := range attrs {
+		f := a.Field
+		var configured string
+		switch {
+		case a.Object && r.SparseWrite:
+			configured = fmt.Sprintf("config.%s.ValueString() != \"\" && !plan.%s.IsUnknown()", f, f)
+		case a.Object:
+			configured = fmt.Sprintf("!plan.%s.IsUnknown() && plan.%s.ValueString() != \"\"", f, f)
+		case r.SparseWrite:
+			configured = fmt.Sprintf("!config.%s.IsNull() && !plan.%s.IsUnknown()", f, f)
+		default:
+			configured = fmt.Sprintf("!plan.%s.IsNull() && !plan.%s.IsUnknown()", f, f)
+		}
+		mark := ""
+		if a.WriteOnly {
+			mark = "\t\t\twriteOnly = true\n"
+		}
+		fmt.Fprintf(b, "\t\tif %s {\n%s%s\t\t}\n", configured, mark, a.followUpStmt("sp", "fd"))
+	}
+	fmt.Fprintf(b, "\t\tswitch {\n")
+	if hasSet {
+		fmt.Fprintf(b, "\t\tcase fd.HasError():\n\t\t\tfor _, d := range fd.Errors() {\n")
+		fmt.Fprintf(b, "\t\t\t\tresp.Diagnostics.AddWarning(%q, %q+d.Summary()+\": \"+d.Detail())\n\t\t\t}\n%s",
+			setCmd+" after "+newCmd+" not sent",
+			"The object was created, but a setting that only "+setCmd+" accepts could not be converted, so none of them was applied. "+next+" Error: ",
+			failed)
+	}
+	fmt.Fprintf(b, "\t\tcase !followUp:\n")
+	if !r.IdentityIsName && r.Update.IdentityField != "" {
+		// Without a key the Set-* would not address the new object.
+		fmt.Fprintf(b, "\t\tcase ident == \"\":\n")
+		fmt.Fprintf(b, "\t\t\tresp.Diagnostics.AddWarning(%q, %q)\n%s",
+			setCmd+" after "+newCmd+" not sent",
+			newCmd+" returned no identity, so the settings that only "+setCmd+" accepts were not applied. "+next,
+			failed)
+	}
+	fmt.Fprintf(b, "\t\tdefault:\n")
+	fmt.Fprintf(b, "\t\t\tif _, err := %s; err != nil {\n", cfg.writeCall(svc, r.Update.Method, "sp"))
+	fmt.Fprintf(b, "\t\t\t\tresp.Diagnostics.AddWarning(%q, %q+err.Error())\n%s",
+		setCmd+" after "+newCmd+" failed",
+		"The object was created, but its settings that only "+setCmd+" accepts were not applied. "+next+" Error: ",
+		strings.Replace(failed, "\t\t\t", "\t\t\t\t", 1))
+	fmt.Fprintf(b, "\t\t\t} else {\n")
+	fmt.Fprintf(b, "\t\t\t\treflected = reconcile.ReflectsFields(map[string]types.String{\n")
+	for _, a := range readable {
+		if a.Type == TypeString && !a.Object && len(a.StateMap) == 0 {
+			fmt.Fprintf(b, "\t\t\t\t\t%q: cfg.%s,\n", a.APIName, a.Field)
+		}
+	}
+	fmt.Fprintf(b, "\t\t\t\t}, getString)\n")
+	only := r
+	only.Attributes = readable
+	genScalarReflected(b, only, false)
+	fmt.Fprintf(b, "\t\t\t}\n\t\t}\n")
+	if writeOnly {
+		// The key cannot be stored only when the framework passed no private
+		// state; that must not fail the create either.
+		fmt.Fprintf(b, "\t\tif failed && writeOnly {\n")
+		fmt.Fprintf(b, "\t\t\t// Read never reads a write-only attribute, and the state must record the\n")
+		fmt.Fprintf(b, "\t\t\t// configured value, so no plan would send it again. The key makes the\n")
+		fmt.Fprintf(b, "\t\t\t// next Read drop the value from the state.\n")
+		fmt.Fprintf(b, "\t\t\tfor _, d := range resp.Private.SetKey(ctx, %q, []byte(\"true\")) {\n", followUpPendingKey)
+		fmt.Fprintf(b, "\t\t\t\tresp.Diagnostics.AddWarning(d.Summary(), d.Detail())\n\t\t\t}\n\t\t}\n")
+	}
+	fmt.Fprintf(b, "\t}\n")
+	return true
 }
 
 // genAdoptBranch emits the Create adopt short-circuit for an IdentityIsName
@@ -491,6 +643,19 @@ func genRead(b *bytes.Buffer, cfg Config, r Resource, recv, model string) {
 	fmt.Fprintf(b, "\tif !r.refresh(ctx, r.identityOf(state), &state, &resp.Diagnostics, nil) {\n")
 	fmt.Fprintf(b, "\t\tif !resp.Diagnostics.HasError() {\n\t\t\tresp.State.RemoveResource(ctx)\n\t\t}\n\t\treturn\n\t}\n")
 	fmt.Fprintf(b, "\tr.reconcileRead(&prior, &state)\n")
+	// A create whose follow-up Set-* did not go through left the configured
+	// write-only values in the state (see genCreateFollowUp). Nothing reads
+	// them, so drop them here: the next plan then shows them as an in-place
+	// update, and Update sends them.
+	if wo := r.followUpWriteOnly(); len(wo) > 0 {
+		fmt.Fprintf(b, "\t// A create whose follow-up %s did not go through recorded write-only\n", r.cmdlet("Set"))
+		fmt.Fprintf(b, "\t// values that were not applied. Drop them, so the next plan sends them.\n")
+		fmt.Fprintf(b, "\tif pending, _ := req.Private.GetKey(ctx, %q); len(pending) > 0 {\n", followUpPendingKey)
+		for _, a := range wo {
+			fmt.Fprintf(b, "\t\tstate.%s = %s\n", a.Field, a.nullValue())
+		}
+		fmt.Fprintf(b, "\t\tresp.Diagnostics.Append(resp.Private.SetKey(ctx, %q, nil)...)\n\t}\n", followUpPendingKey)
+	}
 	fmt.Fprintf(b, "\tresp.Diagnostics.Append(resp.State.Set(ctx, &state)...)\n}\n\n")
 }
 
@@ -545,7 +710,7 @@ func genUpdate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	}
 	fmt.Fprintf(b, "\t}, getString)\n")
 	genToggleReflected(b, r)
-	genScalarReflected(b, r)
+	genScalarReflected(b, r, true)
 	fmt.Fprintf(b, "\tr.refresh(ctx, id, &plan, &resp.Diagnostics, reflected)\n")
 	// Keep the planned id (prior state, via UseStateForUnknown): the object's GUID
 	// can change on Set (e.g. a Default policy after
@@ -849,11 +1014,7 @@ func genHelpers(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg s
 			// still unknown here; state must hold a known value after apply.
 			// Every non-Required attribute is Optional+Computed in the schema
 			// (modeFields), whatever a.Computed says, so key on Required.
-			null := "types." + a.tfType() + "Null()"
-			if a.Type == TypeStringSet {
-				null = "types.SetNull(types.StringType)"
-			}
-			fmt.Fprintf(b, "\tif read.%s.IsUnknown() {\n\t\tread.%s = %s\n\t}\n", a.Field, a.Field, null)
+			fmt.Fprintf(b, "\tif read.%s.IsUnknown() {\n\t\tread.%s = %s\n\t}\n", a.Field, a.Field, a.nullValue())
 		}
 	}
 	if r.Members != nil {
@@ -950,13 +1111,24 @@ func genToggleReflected(b *bytes.Buffer, r Resource) {
 // getStateBool mapping as the read, and counts as absent only when neither the
 // state property nor the bool property is present. Toggle attributes are left to
 // genToggleReflected.
-func genScalarReflected(b *bytes.Buffer, r Resource) {
+//
+// With changed, an attribute counts when its planned value differs from
+// `state`, which must be in scope. Create's follow-up Set-* has no state yet and
+// sends every configured attribute, so there it counts whenever it is planned.
+func genScalarReflected(b *bytes.Buffer, r Resource, changed bool) {
+	sent := func(f string) string {
+		cond := fmt.Sprintf("!cfg.%s.IsUnknown() && !cfg.%s.IsNull()", f, f)
+		if changed {
+			cond += fmt.Sprintf(" && !cfg.%s.Equal(state.%s)", f, f)
+		}
+		return cond
+	}
 	for _, a := range r.Attributes {
 		if a.InUpdate && len(a.StateMap) > 0 {
 			// A mapped string: wait until the mapped read shows the written value,
 			// unless the object does not carry the state property at all.
 			f := a.Field
-			fmt.Fprintf(b, "\tif !cfg.%s.IsUnknown() && !cfg.%s.IsNull() && !cfg.%s.Equal(state.%s) {\n", f, f, f, f)
+			fmt.Fprintf(b, "\tif %s {\n", sent(f))
 			fmt.Fprintf(b, "\t\tprev, want := reflected, cfg.%s.ValueString()\n", f)
 			fmt.Fprintf(b, "\t\treflected = func(obj map[string]any) bool {\n\t\t\treturn prev(obj) && %s\n\t\t}\n\t}\n", a.stateStringReflects("want"))
 			continue
@@ -978,7 +1150,7 @@ func genScalarReflected(b *bytes.Buffer, r Resource) {
 			continue
 		}
 		f := a.Field
-		fmt.Fprintf(b, "\tif !cfg.%s.IsUnknown() && !cfg.%s.IsNull() && !cfg.%s.Equal(state.%s) {\n", f, f, f, f)
+		fmt.Fprintf(b, "\tif %s {\n", sent(f))
 		fmt.Fprintf(b, "\t\tprev, want := reflected, cfg.%s.%s()\n", f, value)
 		fmt.Fprintf(b, "\t\treflected = func(obj map[string]any) bool {\n\t\t\treturn prev(obj) && (%s || %s == want)\n\t\t}\n\t}\n", absent, read)
 	}

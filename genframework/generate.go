@@ -681,6 +681,71 @@ func (a Attribute) writeStmt(pv string, site writeSite) string {
 	}
 }
 
+// followUpAttrs returns the attributes Create writes with a follow-up Set-*
+// call (see Resource.SetAfterCreate): those Set-* accepts and New-* does not.
+func (r Resource) followUpAttrs() []Attribute {
+	if !r.SetAfterCreate || r.Config || r.Update.Method == "" {
+		return nil
+	}
+	var out []Attribute
+	for _, a := range r.Attributes {
+		if a.InUpdate && !a.InCreate {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// followUpWriteOnly returns the follow-up attributes that are never read back.
+// After a failed follow-up only the state could tell that they are missing, and
+// the state has to record the configured value (see genCreateFollowUp).
+func (r Resource) followUpWriteOnly() []Attribute {
+	var out []Attribute
+	for _, a := range r.followUpAttrs() {
+		if a.WriteOnly {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// nullValue renders the null value of the attribute's model field.
+func (a Attribute) nullValue() string {
+	if a.Type == TypeStringSet {
+		return "types.SetNull(types.StringType)"
+	}
+	return "types." + a.tfType() + "Null()"
+}
+
+// followUpStmt renders the assignment of a configured attribute into the params
+// of Create's follow-up Set-* (pv), terminated by a newline. Each assignment
+// sets followUp, and nothing else does: an attribute that puts nothing into the
+// params must not cause the call. In scope: plan (the planned values, known and
+// configured here) and the diagnostics variable diags for values that cannot be
+// converted.
+//
+// The object is new and not read yet, so there is nothing to compare with or
+// to remove: a full-replace set is sent as configured, [] included, and a Delta
+// list is sent only when it has values. An empty Delta list sends nothing: the
+// API ignores [], and a Remove delta would need the values New-* left.
+func (a Attribute) followUpStmt(pv, diags string) string {
+	f := a.Field
+	const sent = "followUp = true\n"
+	switch {
+	case a.Type == TypeStringSet && a.Delta:
+		return fmt.Sprintf("if v := toStringSlice(ctx, plan.%s, &%s); len(v) > 0 {\n%s.%s = append([]string{}, v...)\n%s}\n", f, diags, pv, f, sent)
+	case a.Type == TypeStringSet:
+		return fmt.Sprintf("%s.%s = append([]string{}, toStringSlice(ctx, plan.%s, &%s)...)\n%s", pv, f, f, diags, sent)
+	case a.Object:
+		return fmt.Sprintf("%s.%s = objectParam(plan.%s.ValueString())\n%s", pv, f, f, sent)
+	case a.PointerParam:
+		// The same guard as every other write of a pointer field (see writeStmt).
+		return fmt.Sprintf("if !plan.%s.IsUnknown() {\n%s.%s = %s\n%s}\n", f, pv, f, a.planValue(), sent)
+	default:
+		return fmt.Sprintf("%s.%s = %s\n%s", pv, f, a.planValue(), sent)
+	}
+}
+
 // customStateValue reports whether a StateField bool matches a value other than
 // "Enabled", which getStateBool (the provider helper) cannot express.
 func (a Attribute) customStateValue() bool {

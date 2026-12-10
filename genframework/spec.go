@@ -70,11 +70,15 @@ type Attribute struct {
 	// Delta marks a TypeStringSet whose Set params also carry a companion
 	// <Field>Delta field (go-exoscc: Set-* params that are System.Object with docs
 	// type MultiValuedProperty). These APIs ignore an empty list, so clearing needs
-	// a Remove delta. When the planned set is empty, a Set-* write re-reads the
-	// object and sends <Field>Delta = listRemoveDelta(<current values>). It reads
-	// the server values rather than state, which holds the configured (not
-	// normalized) strings. A non-empty set is still sent as a full replace, and
-	// New-* never sends a delta.
+	// a Remove delta. When the planned set is empty, a Set-* write sends
+	// <Field>Delta = listRemoveDelta(<current values>), and nothing when there
+	// are none. The values are the server's rather than those of the state,
+	// which holds the configured (not normalized) strings: Update, the Create of
+	// a Config resource and the AdoptIdentity branch re-read the object for
+	// them. A non-empty set is still sent as a full replace, and New-* never
+	// sends a delta. Neither does the follow-up Set-* of Create
+	// (SetAfterCreate): it runs before the new object is read, so an empty
+	// planned set sends nothing there.
 	Delta bool
 	// StateField names a string read-back property the attribute is read from
 	// instead of APIName.
@@ -268,6 +272,41 @@ type Resource struct {
 	// -EndUserSpamNotificationFrequency, valid range 1-15). Set it whenever the
 	// bindings use pointer fields (Teams, and the go-exoscc typed bindings).
 	SparseWrite bool
+	// SetAfterCreate makes Create write the configured attributes that only
+	// Set-* accepts (InUpdate and not InCreate, e.g. Set-Mailbox
+	// -HiddenFromAddressListsEnabled) with one follow-up Set-* call, sent right
+	// after New-* and before the object is read back. Without it such an
+	// attribute is accepted in the configuration but not sent on create: the
+	// state records the configured value, and only the update planned by the
+	// next run writes it.
+	//
+	// The call is keyed by the identity from the create response, or by the
+	// planned identity with IdentityIsName, and retries not-found like every
+	// main write, since the new object may not have reached every server yet.
+	// It sends every configured attribute of that kind, whatever New-* left:
+	// nothing is read yet to compare with. An Object attribute is sent when
+	// non-empty, a set as configured ([] included), a Delta set only when it has
+	// values (an empty one would need a Remove delta of values not read yet).
+	// Unconfigured attributes are not sent, and the call is skipped when nothing
+	// was put into its params. The one read-back that follows waits until it
+	// shows what was sent, as the read after an Update does.
+	//
+	// A follow-up that does not go through (a value that cannot be converted, a
+	// create response without an identity, a failed Set-*) is reported as a
+	// warning, not as an error. The object exists by then, and Create reads it
+	// and saves the state: a state saved together with an error makes Terraform
+	// taint the resource and replace (delete and re-create) it on the next
+	// apply. The state keeps the configured values, as Terraform requires of a
+	// create. The next refresh reads the real ones, so the next plan shows the
+	// missing settings as an in-place update. A WriteOnly attribute is never
+	// read, so for it Create sets a key in the resource's private state, and the
+	// next Read drops the recorded value (null) and clears the key, with the
+	// same effect on the plan. Only resources with a WriteOnly attribute among
+	// those of the follow-up get this code.
+	//
+	// Ignored on Config resources (their Create applies Set-* already), on the
+	// AdoptIdentity branch, on Assignment resources and without an Update op.
+	SetAfterCreate bool
 
 	// Assignment marks a per-user policy-assignment resource: it manages the grant
 	// of a named policy instance to a single user (Grant-Cs<Type>Policy) rather
