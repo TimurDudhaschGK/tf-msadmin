@@ -103,6 +103,35 @@ func TestSetAfterCreateIdentityIsName(t *testing.T) {
 	}
 }
 
+// TestSetAfterCreateCarriesUpdateSwitches checks that the follow-up Set-* is
+// sent with the switches of the Update op, and that the switches alone do not
+// cause the call.
+func TestSetAfterCreateCarriesUpdateSwitches(t *testing.T) {
+	cfg, r := mailboxFixture()
+	r.Update.Switches = []Switch{{Field: "BypassSecurityGroupManagerCheck", Pointer: true}}
+	create := methodBody(t, genOne(t, cfg, r), "Create")
+	sp := strings.Index(create, "sp := exo.SetMailboxParams{}")
+	sw := strings.Index(create, "sp.BypassSecurityGroupManagerCheck = ")
+	gate := strings.Index(create, "followUp := false")
+	if sp < 0 || sw < sp || gate < sw {
+		t.Fatalf("the follow-up must set the switch between the params and the followUp gate:\n%s", create)
+	}
+	if strings.Count(create, "followUp = true") == 0 || strings.Contains(create[sw:gate], "followUp = true") {
+		t.Fatalf("a switch must not cause the follow-up call:\n%s", create)
+	}
+	// The call still waits for an attribute: its gate lies between the switch
+	// and the call.
+	skip, call := strings.Index(create, "case !followUp:"), strings.Index(create, "r.client.EXO.SetMailbox, sp")
+	if skip < gate || call < skip {
+		t.Fatalf("the follow-up call must be skipped when only the switch is set:\n%s", create)
+	}
+	// Without a Set-only attribute there is no follow-up to carry it.
+	r.Attributes = r.Attributes[:2]
+	if create := methodBody(t, genOne(t, cfg, r), "Create"); strings.Contains(create, "BypassSecurityGroupManagerCheck") {
+		t.Errorf("Create carries a Set switch although it sends no Set-*:\n%s", create)
+	}
+}
+
 // followUpBlock returns the follow-up block of the generated Create and what
 // follows it, from the read-back on.
 func followUpBlock(t *testing.T, create string) (block, rest string) {

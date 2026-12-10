@@ -153,7 +153,8 @@ type Op struct {
 	// They are emitted on:
 	//   - Create: the New-* call;
 	//   - Update: every Set-* call, which is the one in Update, the Create of a
-	//     Config resource and the AdoptIdentity branch of Create;
+	//     Config resource, the AdoptIdentity branch of Create and the follow-up
+	//     of Create (Resource.SetAfterCreate);
 	//   - Delete: the Remove-* call.
 	//
 	// The member replacement takes its own (MemberCollection.UpdateSwitches).

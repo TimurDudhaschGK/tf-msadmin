@@ -366,6 +366,11 @@ func genCreateFollowUp(b *bytes.Buffer, cfg Config, r Resource, svc, pkg string)
 	if r.Update.IdentityField != "" {
 		fmt.Fprintf(b, "\t\tsp.%s = ident\n", r.Update.IdentityField)
 	}
+	// The follow-up is a Set like any other, so it carries the switches of the
+	// Update op: a group an app-only caller created takes its Set-only
+	// attributes only with -BypassSecurityGroupManagerCheck. The switches alone
+	// never cause the call; followUp does.
+	b.WriteString(switchAssigns("\t\t", "sp", r.Update.Switches))
 	fmt.Fprintf(b, "\t\tfollowUp := false\n")
 	if writeOnly {
 		fmt.Fprintf(b, "\t\twriteOnly, failed := false, false\n")
