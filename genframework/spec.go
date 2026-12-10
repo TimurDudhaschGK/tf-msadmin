@@ -227,6 +227,27 @@ type Resource struct {
 	// -EndUserSpamNotificationFrequency, valid range 1-15). Set it whenever the
 	// bindings use pointer fields (Teams, and the go-exoscc typed bindings).
 	SparseWrite bool
+	// SetAfterCreate makes Create write, right after New-*, the configured
+	// attributes that only Set-* accepts (InUpdate and not InCreate, e.g.
+	// Set-Mailbox -HiddenFromAddressListsEnabled) with one follow-up Set-* call,
+	// and read the object back once more. Without it such an attribute is
+	// accepted in the configuration but not sent on create: the state records the
+	// configured value, and only the update planned by the next run writes it.
+	//
+	// An attribute is sent when it is configured and differs from what New-* left
+	// (a WriteOnly one whenever it is configured). The call is skipped when there
+	// is nothing to send.
+	//
+	// A failed follow-up call is reported as a warning, not as an error: the
+	// object exists by then, and an error on create makes Terraform taint the
+	// resource and replace (delete and re-create) it on the next apply. The state
+	// keeps the configured values, as Terraform requires of a successful create;
+	// the next refresh reads the real ones, so the next plan shows the missing
+	// settings as an in-place update.
+	//
+	// Ignored on Config resources (their Create applies Set-* already) and on the
+	// AdoptIdentity branch.
+	SetAfterCreate bool
 
 	// Assignment marks a per-user policy-assignment resource: it manages the grant
 	// of a named policy instance to a single user (Grant-Cs<Type>Policy) rather

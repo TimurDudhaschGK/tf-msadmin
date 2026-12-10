@@ -594,6 +594,42 @@ func (a Attribute) writeStmt(pv string, site writeSite) string {
 	}
 }
 
+// followUpAttrs returns the attributes Create writes with a follow-up Set-*
+// call (see Resource.SetAfterCreate): those Set-* accepts and New-* does not.
+func (r Resource) followUpAttrs() []Attribute {
+	if !r.SetAfterCreate || r.Config || r.Update.Method == "" {
+		return nil
+	}
+	var out []Attribute
+	for _, a := range r.Attributes {
+		if a.InUpdate && !a.InCreate {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// followUpStmt renders the assignment of a configured attribute into the params
+// of Create's follow-up Set-* (pv), terminated by a newline. In scope: plan (the
+// planned values) and state (the object as New-* left it). Unlike an update, a
+// cleared Delta list takes the values to remove from state, which is a fresh
+// read of the server here, so no second read is needed.
+func (a Attribute) followUpStmt(pv string) string {
+	f := a.Field
+	switch {
+	case a.Type == TypeStringSet:
+		clear := fmt.Sprintf("%s.%s = []string{}\n", pv, f)
+		if a.Delta {
+			clear = fmt.Sprintf("if rm := toStringSlice(ctx, state.%s, &resp.Diagnostics); len(rm) > 0 {\n%s.%sDelta = listRemoveDelta(rm)\n}\n", f, pv, f)
+		}
+		return fmt.Sprintf("if v := toStringSlice(ctx, plan.%s, &resp.Diagnostics); len(v) > 0 {\n%s.%s = append([]string{}, v...)\n} else {\n%s}\n", f, pv, f, clear)
+	case a.Object:
+		return fmt.Sprintf("%s.%s = objectParam(plan.%s.ValueString())\n", pv, f, f)
+	default:
+		return a.writeStmt(pv, siteSet)
+	}
+}
+
 // customStateValue reports whether a StateField bool matches a value other than
 // "Enabled", which getStateBool (the provider helper) cannot express.
 func (a Attribute) customStateValue() bool {

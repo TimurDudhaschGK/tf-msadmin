@@ -270,6 +270,7 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	// if the API returned neither.
 	fmt.Fprintf(b, "\t\tif obj == nil {\n\t\t\tresp.Diagnostics.AddError(%q, %q)\n\t\t\treturn\n\t\t}\n", r.cmdlet("New")+" returned no object", "the cmdlet did not return the created object and it could not be read back")
 	fmt.Fprintf(b, "\t\tread%s(ctx, obj, &plan)\n\t}\n", r.Noun)
+	genCreateFollowUp(b, cfg, r, svc, pkg)
 	if mc := r.Members; mc != nil {
 		fmt.Fprintf(b, "\tif mem := toStringSlice(ctx, cfg.%s, &resp.Diagnostics); len(mem) > 0 {\n", mc.Field)
 		fmt.Fprintf(b, "\t\tif merr := resourcex.RetryWrite(ctx, consistency.Config{}, func(ctx context.Context) error {\n")
@@ -279,6 +280,88 @@ func genCreate(b *bytes.Buffer, cfg Config, r Resource, recv, model, svc, pkg st
 	}
 	fmt.Fprintf(b, "\tr.reconcileState(&cfg, &plan)\n")
 	fmt.Fprintf(b, "\tresp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)\n}\n\n")
+}
+
+// genCreateFollowUp emits, after Create's New-* call and read-back, the
+// follow-up Set-* for the configured attributes that New-* does not accept (see
+// Resource.SetAfterCreate). At this point `cfg` holds the planned values and
+// `plan` the object as read back; inside the block they are renamed to what the
+// write statements expect: `plan` is the planned values, `state` the object as
+// New-* left it.
+//
+// The block never adds an error: the object exists, and an error on create
+// would make Terraform taint it and replace it on the next apply. A failed
+// Set-* and a failed re-read are warnings; reconcileState then keeps the
+// configured values, and the next refresh shows what is missing as drift.
+func genCreateFollowUp(b *bytes.Buffer, cfg Config, r Resource, svc, pkg string) {
+	attrs := r.followUpAttrs()
+	if len(attrs) == 0 {
+		return
+	}
+	needState := false
+	for _, a := range attrs {
+		if !a.WriteOnly || (a.Type == TypeStringSet && a.Delta) {
+			needState = true
+		}
+	}
+	setCmd, newCmd := r.cmdlet("Set"), r.cmdlet("New")
+	fmt.Fprintf(b, "\t// Follow-up %s: the configured attributes that %s does not accept.\n", setCmd, newCmd)
+	fmt.Fprintf(b, "\t{\n")
+	fmt.Fprintf(b, "\t\tcreated := &plan // the object as %s left it; read again below\n", newCmd)
+	if needState {
+		fmt.Fprintf(b, "\t\tstate := *created\n")
+	}
+	fmt.Fprintf(b, "\t\tplan := cfg // the planned values\n")
+	fmt.Fprintf(b, "\t\tsp := %s.%s{}\n", pkg, r.Update.Params)
+	if r.Update.IdentityField != "" {
+		fmt.Fprintf(b, "\t\tsp.%s = ident\n", r.Update.IdentityField)
+	}
+	fmt.Fprintf(b, "\t\tfollowUp := false\n")
+	for _, a := range attrs {
+		f := a.Field
+		var configured string
+		switch {
+		case a.Object && r.SparseWrite:
+			configured = fmt.Sprintf("config.%s.ValueString() != \"\" && !plan.%s.IsUnknown()", f, f)
+		case a.Object:
+			configured = fmt.Sprintf("!plan.%s.IsUnknown() && plan.%s.ValueString() != \"\"", f, f)
+		case r.SparseWrite:
+			configured = fmt.Sprintf("!config.%s.IsNull() && !plan.%s.IsUnknown()", f, f)
+		default:
+			configured = fmt.Sprintf("!plan.%s.IsNull() && !plan.%s.IsUnknown()", f, f)
+		}
+		if !a.WriteOnly {
+			// What New-* left already matches: nothing to write.
+			configured += fmt.Sprintf(" && !plan.%s.Equal(state.%s)", f, f)
+		}
+		fmt.Fprintf(b, "\t\tif %s {\n%s\t\t\tfollowUp = true\n\t\t}\n", configured, a.followUpStmt("sp"))
+	}
+	fmt.Fprintf(b, "\t\tif followUp && !resp.Diagnostics.HasError() {\n")
+	fmt.Fprintf(b, "\t\t\tif _, err := %s; err != nil {\n", cfg.writeCall(svc, r.Update.Method, "sp"))
+	fmt.Fprintf(b, "\t\t\t\tresp.Diagnostics.AddWarning(%q, %q+err.Error())\n",
+		setCmd+" after "+newCmd+" failed",
+		"The object was created, but its settings that only "+setCmd+" accepts were not applied. The state records the configured values; the next plan reads the real ones and shows the missing settings as an in-place update. Error: ")
+	fmt.Fprintf(b, "\t\t\t} else {\n")
+	// Wait until the read shows the write, as Update does, over the attributes
+	// of the follow-up only.
+	fmt.Fprintf(b, "\t\t\t\treflected := reconcile.ReflectsFields(map[string]types.String{\n")
+	for _, a := range attrs {
+		if a.Type == TypeString && !a.Object && len(a.StateMap) == 0 {
+			fmt.Fprintf(b, "\t\t\t\t\t%q: cfg.%s,\n", a.APIName, a.Field)
+		}
+	}
+	fmt.Fprintf(b, "\t\t\t\t}, getString)\n")
+	if needState {
+		only := r
+		only.Attributes = attrs
+		genScalarReflected(b, only)
+	}
+	fmt.Fprintf(b, "\t\t\t\tvar rd diag.Diagnostics\n")
+	fmt.Fprintf(b, "\t\t\t\tif !r.refresh(ctx, ident, created, &rd, reflected) && rd.HasError() {\n")
+	fmt.Fprintf(b, "\t\t\t\t\tresp.Diagnostics.AddWarning(%q, %q)\n\t\t\t\t}\n",
+		r.cmdlet("Get")+" after "+setCmd+" failed",
+		"The object was created and "+setCmd+" succeeded, but the object could not be read back. The state records the configured values; the next plan reads the real ones.")
+	fmt.Fprintf(b, "\t\t\t}\n\t\t}\n\t}\n")
 }
 
 // genAdoptBranch emits the Create adopt short-circuit for an IdentityIsName
